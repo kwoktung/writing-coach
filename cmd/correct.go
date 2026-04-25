@@ -5,6 +5,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -75,28 +77,51 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 		}
 	}
 
+	msgs = history.Deduplicate(msgs)
+
 	if len(msgs) == 0 {
 		fmt.Printf("No substantive messages found for %s.\n", date)
 		return nil
 	}
 
-	fmt.Printf("Processing %d messages for %s...\n", len(msgs), date)
+	fmt.Printf("Processing %d messages for %s (parallel, window=10)...\n", len(msgs), date)
 
 	type msgResult struct {
 		entry   history.Entry
 		compact *claude.CompactResult
+		err     error
 	}
 	results := make([]msgResult, len(msgs))
-	mostFlawedIdx := 0
+
+	const workerWindow = 10
+	sem := make(chan struct{}, workerWindow)
+	var wg sync.WaitGroup
+	var done atomic.Int32
 
 	for i, msg := range msgs {
-		fmt.Printf("  [%d/%d] %s\n", i+1, len(msgs), truncate(msg.Display, 60))
-		res, err := claude.CompactFeedback(msg.Display)
-		if err != nil {
-			return fmt.Errorf("feedback for message %d: %w", i+1, err)
+		wg.Add(1)
+		go func(i int, msg history.Entry) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			res, ferr := claude.CompactFeedback(msg.Display)
+			results[i] = msgResult{entry: msg, compact: res, err: ferr}
+			n := done.Add(1)
+			fmt.Printf("  [%d/%d] %s\n", n, len(msgs), truncate(msg.Display, 60))
+		}(i, msg)
+	}
+	wg.Wait()
+
+	for i, r := range results {
+		if r.err != nil {
+			return fmt.Errorf("feedback for message %d: %w", i+1, r.err)
 		}
-		results[i] = msgResult{entry: msg, compact: res}
-		if len(res.Corrections) > len(results[mostFlawedIdx].compact.Corrections) {
+	}
+
+	mostFlawedIdx := 0
+	for i, r := range results {
+		if len(r.compact.Corrections) > len(results[mostFlawedIdx].compact.Corrections) {
 			mostFlawedIdx = i
 		}
 	}
@@ -171,6 +196,7 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 }
 
 func truncate(s string, n int) string {
+	s = strings.Join(strings.Fields(s), " ")
 	if len(s) <= n {
 		return s
 	}
