@@ -11,18 +11,19 @@ import (
 	"kwoktung.com/writing-coach/internal/claude"
 	"kwoktung.com/writing-coach/internal/history"
 	"kwoktung.com/writing-coach/internal/state"
+	"kwoktung.com/writing-coach/internal/tui"
 )
 
 var targetDate string
 
 var correctCmd = &cobra.Command{
 	Use:   "correct",
-	Short: "Generate per-message writing feedback for today's and yesterday's messages",
+	Short: "Generate per-message writing feedback for a selected date",
 	RunE:  runCorrect,
 }
 
 func init() {
-	correctCmd.Flags().StringVar(&targetDate, "date", "", "Process messages from a specific date (YYYY-MM-DD); skips cursor update")
+	correctCmd.Flags().StringVar(&targetDate, "date", "", "Date to process (YYYY-MM-DD); skips interactive picker")
 }
 
 func runCorrect(_ *cobra.Command, _ []string) error {
@@ -31,57 +32,56 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 		return fmt.Errorf("setup dirs: %w", err)
 	}
 
-	st, err := state.Load()
-	if err != nil {
-		return fmt.Errorf("load state: %w", err)
-	}
-
 	home, _ := os.UserHomeDir()
 	historyPath := filepath.Join(home, ".claude", "history.jsonl")
+	correctionDir := filepath.Join(baseDir, "correction")
 
-	entries, totalLines, err := history.Parse(historyPath, st.LastLine)
+	date := targetDate
+	if date == "" {
+		dates, err := history.UniqueDates(historyPath)
+		if err != nil {
+			return fmt.Errorf("scan history: %w", err)
+		}
+
+		items := make([]tui.DateItem, len(dates))
+		for i, d := range dates {
+			_, statErr := os.Stat(filepath.Join(correctionDir, d+".md"))
+			items[i] = tui.DateItem{Date: d, Corrected: statErr == nil}
+		}
+
+		date, err = tui.RunDatePicker(items)
+		if err != nil {
+			return err
+		}
+		if date == "" {
+			fmt.Println("Cancelled.")
+			return nil
+		}
+	}
+
+	if _, err := time.ParseInLocation("2006-01-02", date, time.Local); err != nil {
+		return fmt.Errorf("invalid --date format (want YYYY-MM-DD): %w", err)
+	}
+
+	entries, _, err := history.Parse(historyPath, 0)
 	if err != nil {
 		return fmt.Errorf("parse history: %w", err)
 	}
 
-	now := time.Now()
-	var allowedDates []string
-	if targetDate != "" {
-		if _, err := time.ParseInLocation("2006-01-02", targetDate, time.Local); err != nil {
-			return fmt.Errorf("invalid --date format (want YYYY-MM-DD): %w", err)
-		}
-		allowedDates = []string{targetDate}
-	} else {
-		allowedDates = []string{
-			now.Local().Format("2006-01-02"),
-			now.Local().AddDate(0, 0, -1).Format("2006-01-02"),
-		}
-	}
-
-	allowed := make(map[string]bool, len(allowedDates))
-	for _, d := range allowedDates {
-		allowed[d] = true
-	}
-
 	var msgs []history.Entry
 	for _, e := range entries {
-		dateKey := e.Time().Local().Format("2006-01-02")
-		if allowed[dateKey] && history.IsSubstantive(e) {
+		if e.Time().Local().Format("2006-01-02") == date && history.IsSubstantive(e) {
 			msgs = append(msgs, e)
 		}
 	}
 
 	if len(msgs) == 0 {
-		fmt.Println("No new messages to review.")
-		if targetDate == "" {
-			return state.Save(state.State{LastLine: totalLines})
-		}
+		fmt.Printf("No substantive messages found for %s.\n", date)
 		return nil
 	}
 
-	fmt.Printf("Processing %d messages...\n", len(msgs))
+	fmt.Printf("Processing %d messages for %s...\n", len(msgs), date)
 
-	// Collect compact results first to find the most flawed message
 	type msgResult struct {
 		entry   history.Entry
 		compact *claude.CompactResult
@@ -101,7 +101,6 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 		}
 	}
 
-	// Get full feedback for the most flawed message
 	var fullResult *claude.FullResult
 	if len(results[mostFlawedIdx].compact.Corrections) > 0 {
 		fmt.Printf("  Getting full feedback for featured message...\n")
@@ -111,16 +110,13 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 		}
 	}
 
-	// Write output
-	correctionDir := filepath.Join(baseDir, "correction")
 	if err := os.MkdirAll(correctionDir, 0755); err != nil {
 		return err
 	}
-	dateStr := now.Format("2006-01-02")
-	outPath := filepath.Join(correctionDir, dateStr+".md")
+	outPath := filepath.Join(correctionDir, date+".md")
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("# Writing Corrections — %s\n\n", dateStr))
+	sb.WriteString(fmt.Sprintf("# Writing Corrections — %s\n\n", date))
 
 	for i, r := range results {
 		t := r.entry.Time().Local().Format("15:04")
@@ -167,22 +163,11 @@ func runCorrect(_ *cobra.Command, _ []string) error {
 		}
 	}
 
-	flag := os.O_CREATE | os.O_WRONLY | os.O_APPEND
-	f, err := os.OpenFile(outPath, flag, 0644)
-	if err != nil {
+	if err := os.WriteFile(outPath, []byte(sb.String()), 0644); err != nil {
 		return err
 	}
-	defer f.Close()
-	_, err = f.WriteString(sb.String())
-	if err != nil {
-		return err
-	}
-
 	fmt.Printf("Written to %s\n", outPath)
-	if targetDate != "" {
-		return nil
-	}
-	return state.Save(state.State{LastLine: totalLines})
+	return nil
 }
 
 func truncate(s string, n int) string {
