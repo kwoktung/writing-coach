@@ -62,7 +62,7 @@ type claudeEnvelope struct {
 }
 
 func runClaude(prompt, schema string) ([]byte, error) {
-	cmd := exec.Command("claude", "-p", "--output-format", "json", "--json-schema", schema)
+	cmd := exec.Command("claude", "-p", "--no-session-persistence", "--output-format", "json", "--json-schema", schema)
 	cmd.Stdin = strings.NewReader(prompt)
 	out, err := cmd.Output()
 	if err != nil {
